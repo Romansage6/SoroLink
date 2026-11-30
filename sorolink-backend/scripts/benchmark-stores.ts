@@ -12,13 +12,13 @@ const windowMs = 60_000;
 
 function report(id: string, terminal: boolean): RunReport {
   return {
-    id, scenarioId: "synthetic-payment", scenarioVersion: 1, scenarioSchemaVersion: 1,
+    id, scenarioId: "synthetic-payment", scenarioVersion: "1.0.0", scenarioSchemaVersion: 1,
     scenarioContentHash: `sha256:${"a".repeat(64)}`, network: "testnet",
     status: terminal ? "passed" : "running", createdAt: new Date(epoch).toISOString(),
     ...(terminal ? { completedAt: new Date(epoch).toISOString() } : {}),
     steps: [{ id: "payment", type: "payment", status: "passed", message: "synthetic" }],
     assertions: [{ type: "balanceEquals", status: "passed", expected: "1.0000000", actual: "1.0000000", message: "synthetic" }],
-    summary: { stepsPassed: 1, stepsFailed: 0, assertionsPassed: 1, assertionsFailed: 0 },
+    summary: { stepsPassed: 1, stepsFailed: 0, assertionsPassed: 1, assertionsFailed: 0, totalDurationMs: 0 },
   };
 }
 

@@ -9,6 +9,8 @@ import { RunService, type RunLifecycleLog } from "../src/run-service.js";
 import { InMemoryRunStore } from "../src/run-store.js";
 import { createScenarioRegistry } from "../src/scenarios.js";
 import { completeScenario } from "./fixtures.js";
+import { CircuitBreaker } from "../src/circuit-breaker.js";
+import type { ReadinessCheck } from "../src/app.js";
 
 const config: AppConfig = {
   host: "127.0.0.1",
@@ -49,10 +51,15 @@ function createApp(options: {
   ledger?: LedgerGateway;
   clock?: () => number;
   runLogger?: { info(fields: RunLifecycleLog): void };
+  readinessChecks?: { horizon?: ReadinessCheck; database?: ReadinessCheck };
+  horizonCircuit?: CircuitBreaker;
 } = {}) {
   const app = buildApp({
     config: options.config ?? config,
     ledger: options.ledger ?? ledger,
+    // Never hit the real Horizon from unit tests.
+    readinessChecks: { horizon: async () => {}, ...options.readinessChecks },
+    ...(options.horizonCircuit ? { horizonCircuit: options.horizonCircuit } : {}),
     ...(options.clock ? { clock: options.clock } : {}),
     ...(options.runLogger ? { runLogger: options.runLogger } : {}),
   });
@@ -91,6 +98,9 @@ describe("SoroLink API", () => {
       'outcome="cancelled"',
       'reason="capacity"',
       'reason="draining"',
+      'state="closed"',
+      'state="open"',
+      'state="half_open"',
     ]);
     expect(response.body).not.toContain("test-scenario");
     expect(response.body).not.toContain("account");
@@ -113,7 +123,7 @@ describe("SoroLink API", () => {
       event: "run.started",
       runId,
       scenarioId: "xlm-payment",
-      scenarioVersion: 1,
+      scenarioVersion: "1.0.0",
       requestId: expect.any(String),
       status: "requested",
     });
@@ -138,7 +148,113 @@ describe("SoroLink API", () => {
   it("reports explicitly disabled persistence readiness on the unchanged P1 path", async () => {
     const response = await createApp().inject({ method: "GET", url: "/ready" });
     expect(response.statusCode).toBe(200);
-    expect(response.json()).toEqual({ status: "ready", network: "testnet", database: "disabled" });
+    expect(response.json()).toEqual({
+      status: "ready",
+      network: "testnet",
+      database: "disabled",
+      services: { horizon: "ready", database: "disabled" },
+    });
+  });
+
+  describe("readiness checks", () => {
+    it("probes Horizon /fee_stats by default and reports it ready", async () => {
+      const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("{}", { status: 200 }));
+      try {
+        const app = buildApp({ config, ledger });
+        apps.push(app);
+        const response = await app.inject({ method: "GET", url: "/ready" });
+
+        expect(response.statusCode).toBe(200);
+        expect(String(fetchMock.mock.calls[0]![0])).toBe("https://horizon-testnet.stellar.org/fee_stats");
+        expect(response.json().services).toEqual({ horizon: "ready", database: "disabled" });
+      } finally {
+        fetchMock.mockRestore();
+      }
+    });
+
+    it("returns 503 when the Horizon probe responds with an error status", async () => {
+      const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("", { status: 503 }));
+      try {
+        const app = buildApp({ config, ledger });
+        apps.push(app);
+        const response = await app.inject({ method: "GET", url: "/ready" });
+
+        expect(response.statusCode).toBe(503);
+        expect(response.json().services.horizon).toBe("unavailable");
+      } finally {
+        fetchMock.mockRestore();
+      }
+    });
+
+    it("returns 503 with individual statuses when Horizon is unreachable", async () => {
+      const app = createApp({ readinessChecks: { horizon: async () => { throw new Error("ECONNREFUSED"); } } });
+      const response = await app.inject({ method: "GET", url: "/ready" });
+
+      expect(response.statusCode).toBe(503);
+      expect(response.json()).toEqual({
+        status: "unavailable",
+        network: "testnet",
+        database: "disabled",
+        services: { horizon: "unavailable", database: "disabled" },
+      });
+    });
+
+    it("returns 503 when a Horizon probe exceeds the readiness timeout", async () => {
+      const app = createApp({
+        config: { ...config, readinessTimeoutMs: 20 },
+        readinessChecks: { horizon: () => new Promise(() => {}) },
+      });
+      const response = await app.inject({ method: "GET", url: "/ready" });
+
+      expect(response.statusCode).toBe(503);
+      expect(response.json().services.horizon).toBe("unavailable");
+    });
+
+    it("runs the database probe in persistence mode and reports it ready", async () => {
+      const selectOne = vi.fn(async () => {});
+      const app = createApp({ readinessChecks: { database: selectOne } });
+      const response = await app.inject({ method: "GET", url: "/ready" });
+
+      expect(response.statusCode).toBe(200);
+      expect(selectOne).toHaveBeenCalledOnce();
+      expect(response.json()).toMatchObject({ status: "ready", database: "ready", services: { horizon: "ready", database: "ready" } });
+    });
+
+    it("returns 503 when the database cannot accept queries", async () => {
+      const app = createApp({ readinessChecks: { database: async () => { throw new DatabaseUnavailableError(); } } });
+      const response = await app.inject({ method: "GET", url: "/ready" });
+
+      expect(response.statusCode).toBe(503);
+      expect(response.json()).toMatchObject({ status: "unavailable", services: { horizon: "ready", database: "unavailable" } });
+    });
+
+    it("keeps /health a dependency-free liveness check", async () => {
+      const horizon = vi.fn(async () => { throw new Error("down"); });
+      const database = vi.fn(async () => { throw new Error("down"); });
+      const app = createApp({ readinessChecks: { horizon, database } });
+      const response = await app.inject({ method: "GET", url: "/health" });
+
+      expect(response.statusCode).toBe(200);
+      expect(response.json()).toEqual({ status: "ok", network: "testnet" });
+      expect(horizon).not.toHaveBeenCalled();
+      expect(database).not.toHaveBeenCalled();
+    });
+  });
+
+  it("exposes the Horizon circuit state in /metrics", async () => {
+    let now = 0;
+    const breaker = new CircuitBreaker("Horizon", { now: () => now });
+    const app = createApp({ config: { ...config, metricsEnabled: true }, horizonCircuit: breaker });
+    for (let i = 0; i < 5; i += 1) await breaker.execute(() => Promise.reject(new Error("down"))).catch(() => {});
+
+    let body = (await app.inject({ method: "GET", url: "/metrics" })).body;
+    expect(body).toContain('sorolink_horizon_circuit_state{state="open"} 1');
+    expect(body).toContain('sorolink_horizon_circuit_state{state="closed"} 0');
+    expect(body).toContain("sorolink_horizon_circuit_opens_total 1");
+
+    now += 30_000;
+    body = (await app.inject({ method: "GET", url: "/metrics" })).body;
+    expect(body).toContain('sorolink_horizon_circuit_state{state="half_open"} 1');
   });
 
   it("fails closed for version history when published persistence is disabled", async () => {
@@ -154,11 +270,21 @@ describe("SoroLink API", () => {
     expect(response.json().items[0].contentHash).toMatch(/^sha256:[a-f0-9]{64}$/);
   });
 
+  it.each(["json", "csv"])("returns 501 for run export in %s format without persistence", async (format) => {
+    const response = await createApp().inject({
+      method: "GET",
+      url: `/api/v1/runs/export?format=${format}`,
+    });
+    expect(response.statusCode).toBe(501);
+    expect(response.json().error.code).toBe("PERSISTENCE_REQUIRED");
+  });
+
   it("publishes an OpenAPI 3.1 document containing declarative endpoints", async () => {
     const response = await createApp().inject({ method: "GET", url: "/openapi.json" });
     expect(response.statusCode).toBe(200);
     expect(response.json()).toMatchObject({ openapi: "3.1.0" });
     expect(response.json().paths).toHaveProperty("/api/v1/runs/definitions");
+    expect(response.json().paths).toHaveProperty("/api/v1/runs/export");
     expect(response.json().paths).toHaveProperty("/api/v1/scenarios/{scenarioId}/versions");
     expect(response.json().paths).toHaveProperty("/api/v1/scenarios/{scenarioId}/versions/{version}/export");
     expect(response.json().components.schemas).toHaveProperty("ScenarioV1");
@@ -179,8 +305,67 @@ describe("SoroLink API", () => {
 
     const started = await app.inject({ method: "POST", url: "/api/v1/runs/definitions", payload: definition });
     expect(started.statusCode).toBe(202);
-    expect(started.json()).toMatchObject({ scenarioId: definition.id, scenarioVersion: 1, scenarioSchemaVersion: 1 });
+    expect(started.json()).toMatchObject({ scenarioId: definition.id, scenarioVersion: "1.0.0", scenarioSchemaVersion: 1 });
     expect(started.json().scenarioContentHash).toBe(validated.json().contentHash);
+  });
+
+  it("performs semantic dry-run validation without calling Testnet", async () => {
+    const execute = vi.fn(async (_scenario: Scenario): Promise<LedgerExecution> => ({
+      steps: [],
+      assertions: [],
+    }));
+    const app = createApp({ ledger: { execute } });
+    const definition = completeScenario();
+    definition.accounts = [{ id: "sender", generate: true, fund: true }];
+    definition.steps = [{
+      id: "pay",
+      type: "payment",
+      from: "missing-sender",
+      to: "missing-recipient",
+      asset: "xlm",
+      amount: "1",
+    }];
+    definition.assertions = [{ type: "accountExists", account: "missing-account" }];
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/api/v1/scenarios/validate?dryRun=true",
+      payload: definition,
+    });
+
+    expect(response.statusCode).toBe(400);
+    expect(response.json().valid).toBe(false);
+    expect(response.json().errors).toBeInstanceOf(Array);
+    expect(response.json().errors.length).toBeGreaterThan(0);
+    expect(response.json().error.details.length).toBeGreaterThan(0);
+    expect(execute).not.toHaveBeenCalled();
+  });
+
+  it("treats dryRun=true as a full local validation and schema-only validation as semantic-free", async () => {
+    const execute = vi.fn(async (_scenario: Scenario): Promise<LedgerExecution> => ({
+      steps: [],
+      assertions: [],
+    }));
+    const app = createApp({ ledger: { execute } });
+    const definition = completeScenario();
+    definition.accounts = [{ id: "issuer", generate: true, fund: true }];
+
+    const schemaOnly = await app.inject({
+      method: "POST",
+      url: "/api/v1/scenarios/validate",
+      payload: definition,
+    });
+    expect(schemaOnly.statusCode).toBe(200);
+
+    const dryRun = await app.inject({
+      method: "POST",
+      url: "/api/v1/scenarios/validate?dryRun=true",
+      payload: definition,
+    });
+    expect(dryRun.statusCode).toBe(400);
+    expect(dryRun.json().valid).toBe(false);
+    expect(dryRun.json().errors.length).toBeGreaterThan(0);
+    expect(execute).not.toHaveBeenCalled();
   });
 
   it("validates and starts a raw YAML scenario", async () => {
@@ -315,6 +500,11 @@ describe("SoroLink API", () => {
     await vi.waitFor(async () => {
       const response = await app.inject({ method: "GET", url: `/api/v1/runs/${id}` });
       expect(response.json().status).toBe("passed");
+      expect(response.json().summary.totalDurationMs).toBeGreaterThanOrEqual(0);
+      for (const step of response.json().steps) {
+        expect(step.startedAt).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+        expect(step.durationMs).toBeGreaterThanOrEqual(0);
+      }
       expect(response.body).not.toMatch(/S[A-Z2-7]{55}/);
     });
   });
@@ -629,6 +819,96 @@ describe("SoroLink API", () => {
         const response = await app.inject({ method: "GET", url });
         expect(response.statusCode).toBe(503);
       }
+    });
+  });
+
+  // ── Issue #41: paginated runs listing ────────────────────────────────────
+  describe("runs listing pagination", () => {
+    // Allow every started run to be admitted regardless of completion timing.
+    const listingConfig: AppConfig = { ...config, maxConcurrentRuns: 10 };
+
+    async function startRuns(app: AppInstance, count: number): Promise<string[]> {
+      const ids: string[] = [];
+      for (let index = 0; index < count; index += 1) {
+        const response = await app.inject({ method: "POST", url: "/api/v1/runs", payload: { scenarioId: "xlm-payment", inputs: {} } });
+        expect(response.statusCode).toBe(202);
+        ids.push(response.json().id as string);
+      }
+      return ids;
+    }
+
+    it("defaults to a limit of 20 and omits nextOffset when every run fits", async () => {
+      const app = createApp({ config: listingConfig });
+      const ids = await startRuns(app, 3);
+      const response = await app.inject({ method: "GET", url: "/api/v1/runs" });
+      expect(response.statusCode).toBe(200);
+      const body = response.json();
+      expect(body.limit).toBe(20);
+      expect(body.offset).toBe(0);
+      expect(body.items).toHaveLength(3);
+      expect(body.items.map((run: { id: string }) => run.id).sort()).toEqual([...ids].sort());
+      expect(body).not.toHaveProperty("nextOffset");
+    });
+
+    it("returns nextOffset while more runs exist and pages through every run exactly once", async () => {
+      let now = Date.parse("2026-01-01T00:00:00.000Z");
+      const app = createApp({ config: listingConfig, clock: () => (now += 1_000) });
+      const ids = await startRuns(app, 5);
+
+      const first = (await app.inject({ method: "GET", url: "/api/v1/runs?limit=2" })).json();
+      expect(first.items).toHaveLength(2);
+      expect(first.nextOffset).toBe(2);
+
+      const second = (await app.inject({ method: "GET", url: `/api/v1/runs?limit=2&offset=${first.nextOffset}` })).json();
+      expect(second.items).toHaveLength(2);
+      expect(second.nextOffset).toBe(4);
+
+      const third = (await app.inject({ method: "GET", url: `/api/v1/runs?limit=2&offset=${second.nextOffset}` })).json();
+      expect(third.items).toHaveLength(1);
+      expect(third).not.toHaveProperty("nextOffset");
+
+      const seen = [...first.items, ...second.items, ...third.items].map((run: { id: string }) => run.id);
+      expect(new Set(seen).size).toBe(5);
+      // Newest first.
+      expect(seen).toEqual([...ids].reverse());
+    });
+
+    it("accepts the maximum limit of 100", async () => {
+      const response = await createApp({ config: listingConfig }).inject({ method: "GET", url: "/api/v1/runs?limit=100" });
+      expect(response.statusCode).toBe(200);
+      expect(response.json().limit).toBe(100);
+    });
+
+    it("returns an empty page for an offset past the end", async () => {
+      const app = createApp({ config: listingConfig });
+      await startRuns(app, 1);
+      const response = await app.inject({ method: "GET", url: "/api/v1/runs?offset=10" });
+      expect(response.statusCode).toBe(200);
+      expect(response.json().items).toEqual([]);
+      expect(response.json()).not.toHaveProperty("nextOffset");
+    });
+
+    it.each([
+      ["limit=0", "limit"],
+      ["limit=101", "limit"],
+      ["limit=-1", "limit"],
+      ["limit=1.5", "limit"],
+      ["limit=abc", "limit"],
+      ["offset=-1", "offset"],
+      ["offset=1.5", "offset"],
+      ["offset=1e2", "offset"],
+    ])("rejects out-of-range or malformed %s with a descriptive 400", async (query, parameter) => {
+      const response = await createApp({ config: listingConfig }).inject({ method: "GET", url: `/api/v1/runs?${query}` });
+      expect(response.statusCode).toBe(400);
+      const error = response.json().error;
+      expect(error.code).toBe("INVALID_REQUEST");
+      expect(error.message).toContain(parameter);
+    });
+
+    it("rejects unknown query parameters with 400", async () => {
+      const response = await createApp({ config: listingConfig }).inject({ method: "GET", url: "/api/v1/runs?page=2" });
+      expect(response.statusCode).toBe(400);
+      expect(response.json().error.code).toBe("INVALID_REQUEST");
     });
   });
 

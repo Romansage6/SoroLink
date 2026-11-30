@@ -2,10 +2,20 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter, usePathname, useSearchParams } from "next/navigation";
-import { ApiError, RateLimitError, downloadReport, getRun, getScenario, listScenarios, startRun, type JsonValue, type RunReport, type ScenarioDetail, type ScenarioSummary } from "@/lib/api";
+import { ApiError, RateLimitError, downloadReport, getRun, getScenario, listScenarios, startRun, type JsonValue, type RunReport, type ScenarioDetail, type ScenarioSummary, type StepResult } from "@/lib/api";
+import { ThemeToggle } from "@/components/theme-toggle";
 
 const terminalStatuses = new Set(["passed", "failed", "cancelled"]);
 const DEFAULT_TAB_TITLE = "SoroLink – Stellar Testing Dashboard";
+const TOAST_DURATION_MS = 5000;
+
+/** #9 — Ctrl+Enter (or ⌘+Enter on macOS) starts a run for the selected scenario. */
+export function isRunShortcut(event: Pick<KeyboardEvent, "key" | "ctrlKey" | "metaKey" | "altKey" | "shiftKey" | "repeat">): boolean {
+  return event.key === "Enter" && (event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && !event.repeat;
+}
+
+/** #6 — Default number of completed runs kept in the session "Recent runs" panel. */
+export const DEFAULT_RECENT_RUNS_LIMIT = 10;
 
 export function getPollingDelay(pollAttempt: number, consecutiveFailures: number): number {
   if (consecutiveFailures > 0) {
@@ -110,6 +120,19 @@ export function formatBalanceDelta(delta: number | string, asset?: string): Form
   return { text: `\u2212${absStr}${suffix}`, tone: "negative", color: "#b91c1c" };
 }
 
+export const SCENARIO_SKELETON_ROWS = 5;
+export const QUICK_START_URL = "https://github.com/SorobanLink/SoroLink#quick-start";
+
+/** Stellar Expert Testnet URL for a transaction hash (#15). */
+export function stellarExpertTxUrl(hash: string): string {
+  return `https://stellar.expert/explorer/testnet/tx/${hash}`;
+}
+
+/** Shorten a transaction hash to its first and last 8 characters (#15). */
+export function truncateHash(hash: string): string {
+  return hash.length > 16 ? `${hash.slice(0, 8)}…${hash.slice(-8)}` : hash;
+}
+
 export function searchScenario(scenario: ScenarioSummary, query: string): boolean {
   const q = query.trim().toLowerCase();
   if (!q) return true;
@@ -144,8 +167,10 @@ function parseCategory(value: string | null): ScenarioFilter {
   return "all";
 }
 
-export function Dashboard() {
+export function Dashboard({ recentRunsLimit = DEFAULT_RECENT_RUNS_LIMIT }: { recentRunsLimit?: number } = {}) {
   const [scenarios, setScenarios] = useState<ScenarioSummary[]>([]);
+  // #6 — Session-scoped recent runs (in memory only; cleared on reload)
+  const [recentRuns, setRecentRuns] = useState<RunReport[]>([]);
   const [selectedId, setSelectedId] = useState<string>("");
   const [run, setRun] = useState<RunReport | null>(null);
   const [loading, setLoading] = useState(true);
@@ -197,6 +222,14 @@ export function Dashboard() {
   // #42 — ARIA live region: tracks last announcement to deduplicate
   const [liveAnnouncement, setLiveAnnouncement] = useState<string>("");
   const lastAnnouncedRef = useRef<string>("");
+
+  // #11 — Single toast shown when a run finishes (passed or failed)
+  const [toast, setToast] = useState<{ id: string; scenarioId: string; status: "passed" | "failed" } | null>(null);
+  useEffect(() => {
+    if (!toast) return;
+    const timer = setTimeout(() => setToast(null), TOAST_DURATION_MS);
+    return () => clearTimeout(timer);
+  }, [toast]);
 
   // Search state — preserved while a run is in progress (#29)
   const [searchQuery, setSearchQuery] = useState<string>("");
@@ -376,27 +409,65 @@ export function Dashboard() {
 
   // #42 — Announce meaningful run lifecycle transitions to assistive technology
   const prevRunStatusRef = useRef<string | null>(null);
+  // #10 — Track the run and how many steps were already announced so each
+  // "Step N complete" message is spoken once per run.
+  const announcedRunIdRef = useRef<string | null>(null);
+  const announcedStepCountRef = useRef(0);
   useEffect(() => {
     const currentStatus = run?.status ?? null;
     const prev = prevRunStatusRef.current;
     prevRunStatusRef.current = currentStatus;
-    if (!currentStatus || currentStatus === prev) return;
-    const scenarioName = run ? (scenarios.find((s) => s.id === run.scenarioId)?.name ?? run.scenarioId) : "";
-    let message = "";
-    if (prev === null && currentStatus && !terminalStatuses.has(currentStatus)) {
-      message = `Run started for scenario ${scenarioName}.`;
-    } else if (currentStatus === "passed") {
-      message = `Run passed for scenario ${scenarioName}.`;
-    } else if (currentStatus === "failed") {
-      const failSummary = run?.summary
+    if (!run || !currentStatus) return;
+
+    if (announcedRunIdRef.current !== run.id) {
+      announcedRunIdRef.current = run.id;
+      // A run first seen already finished (restored/imported) only gets its
+      // final result announced, not a replay of every step.
+      announcedStepCountRef.current = terminalStatuses.has(currentStatus) ? run.steps.length : 0;
+      lastAnnouncedRef.current = "";
+    }
+
+    const scenarioName = scenarios.find((s) => s.id === run.scenarioId)?.name ?? run.scenarioId;
+    const parts: string[] = [];
+    const statusChanged = currentStatus !== prev;
+
+    if (statusChanged && prev === null && !terminalStatuses.has(currentStatus)) {
+      parts.push(`Run started for scenario ${scenarioName}.`);
+    }
+
+    // Every entry in run.steps is a completed step; announce only new ones.
+    const completedSteps = run.steps.length;
+    if (completedSteps > announcedStepCountRef.current) {
+      for (let n = announcedStepCountRef.current + 1; n <= completedSteps; n++) {
+        parts.push(`Step ${n} complete.`);
+      }
+      announcedStepCountRef.current = completedSteps;
+    }
+
+    if (statusChanged && currentStatus === "passed") {
+      parts.push(`Run passed for scenario ${scenarioName}.`);
+    } else if (statusChanged && currentStatus === "failed") {
+      const failSummary = run.summary
         ? `${run.summary.stepsFailed} step${run.summary.stepsFailed !== 1 ? "s" : ""} and ${run.summary.assertionsFailed} assertion${run.summary.assertionsFailed !== 1 ? "s" : ""} failed.`
         : "Check the report for details.";
-      message = `Run failed for scenario ${scenarioName}. ${failSummary}`;
+      parts.push(`Run failed for scenario ${scenarioName}. ${failSummary}`);
     }
+
+    const message = parts.join(" ");
     if (message && message !== lastAnnouncedRef.current) {
       lastAnnouncedRef.current = message;
       setLiveAnnouncement(message);
     }
+
+    // #11 — In-page toast when a live run reaches a terminal state
+    if (
+      statusChanged &&
+      prev !== null &&
+      (currentStatus === "passed" || currentStatus === "failed")
+    ) {
+      setToast({ id: run.id, scenarioId: run.scenarioId, status: currentStatus });
+    }
+    if (!statusChanged) return;
     if (
       notificationsEnabled &&
       run &&
@@ -436,6 +507,26 @@ export function Dashboard() {
     }
   };
 
+  // #6 — Record completed runs in the session history (most recent first)
+  useEffect(() => {
+    if (!run || isOffline || !terminalStatuses.has(run.status)) return;
+    setRecentRuns((prev) => {
+      // Re-opening an entry from the list must not reorder it.
+      if (prev.some((entry) => entry.id === run.id)) {
+        return prev.map((entry) => (entry.id === run.id ? run : entry));
+      }
+      return [run, ...prev].slice(0, Math.max(0, recentRunsLimit));
+    });
+  }, [run, isOffline, recentRunsLimit]);
+
+  function handleSelectRecentRun(entry: RunReport) {
+    setIsOffline(false);
+    setImportError(null);
+    setViewMode("report");
+    setRun(entry);
+    setSelectedId(entry.scenarioId);
+  }
+
   // #25 — Update browser tab title to reflect active run status
   useEffect(() => {
     if (!run) {
@@ -466,7 +557,7 @@ export function Dashboard() {
       .catch((reason: unknown) => {
         if (!active) return;
         if (reason instanceof DOMException && reason.name === "AbortError") return;
-        setCatalogueError(readError(reason));
+        setCatalogueError(describeCatalogueError(reason));
       })
       .finally(() => {
         if (active) setLoading(false);
@@ -656,6 +747,22 @@ export function Dashboard() {
   }
 
   const isRunning = !!run && !terminalStatuses.has(run.status);
+  const canRun = !!selected && !starting && !isRunning && rateLimitCountdown === null;
+
+  // #9 — Keyboard shortcut to start a run; disabled while a run is in progress
+  const runShortcutRef = useRef<() => void>(() => {});
+  runShortcutRef.current = () => {
+    if (canRun) void handleRun();
+  };
+  useEffect(() => {
+    function handleKeyDown(event: KeyboardEvent) {
+      if (!isRunShortcut(event)) return;
+      event.preventDefault();
+      runShortcutRef.current();
+    }
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, []);
 
   return (
     <main>
@@ -683,12 +790,37 @@ export function Dashboard() {
       >
         {liveAnnouncement}
       </div>
+      {/* #11 — Run completion toast (auto-dismisses after 5s) */}
+      {toast && (
+        <div
+          key={toast.id}
+          className={`toast toast--${toast.status}`}
+          role="alert"
+          data-testid="run-toast"
+        >
+          <span className="toast-message">
+            <strong>{toast.status === "passed" ? "Run passed" : "Run failed"}</strong>
+            <span>Scenario <code>{toast.scenarioId}</code> {toast.status}.</span>
+          </span>
+          <button
+            type="button"
+            className="toast-dismiss"
+            aria-label="Dismiss notification"
+            onClick={() => setToast(null)}
+          >
+            ×
+          </button>
+        </div>
+      )}
       <header className="topbar shell">
         <a className="brand" href="#top" aria-label="SoroLink home">
           <img className="brand-mark" src="/sorolink-mark.svg" width="38" height="38" alt="" aria-hidden="true" />
           <span>sorolink</span>
         </a>
-        <a className="docs-link" href="https://developers.stellar.org" target="_blank" rel="noreferrer">Docs <ArrowIcon /></a>
+        <div className="topbar-actions">
+          <ThemeToggle />
+          <a className="docs-link" href="https://developers.stellar.org" target="_blank" rel="noreferrer">Docs <ArrowIcon /></a>
+        </div>
       </header>
 
       <section className="hero shell" id="top">
@@ -844,12 +976,24 @@ export function Dashboard() {
           aria-busy={loading}
         >
           {loading ? (
-            [1, 2, 3].map((item) => <div className="scenario-card skeleton" key={item} />)
+            Array.from({ length: SCENARIO_SKELETON_ROWS }, (_, item) => (
+              <div className="scenario-card skeleton" data-testid="scenario-skeleton" aria-hidden="true" key={item} />
+            ))
           ) : catalogueError ? (
             <div className="empty-scenarios" role="alert" aria-live="polite">
               <strong>Couldn&apos;t load scenarios</strong>
               <p>{catalogueError}</p>
               <button type="button" className="run-button run-button--secondary" style={{ marginTop: '16px', minWidth: 'auto', padding: '10px 16px' }} onClick={loadScenarios}>Retry</button>
+            </div>
+          ) : scenarios.length === 0 ? (
+            <div className="empty-scenarios empty-scenarios--none" role="status" aria-live="polite" data-testid="no-scenarios-empty-state">
+              <EmptyScenariosIllustration />
+              <strong>No scenarios available</strong>
+              <p>
+                The backend returned an empty scenario catalogue. Check that the backend is running, that the
+                frontend points at the right backend URL, and that its scenarios directory contains scenario files.{" "}
+                <a href={QUICK_START_URL} target="_blank" rel="noopener noreferrer">Read the quick-start guide</a>
+              </p>
             </div>
           ) : filteredScenarios.length === 0 ? (
             <div className="empty-scenarios" role="status" aria-live="polite">
@@ -959,15 +1103,22 @@ export function Dashboard() {
 
         <div className="launch-panel">
           <div><span className="label">SELECTED SCENARIO</span><strong>{selected?.name ?? "Choose a scenario"}</strong><span>{selected?.id ?? "—"}</span></div>
-          <button
-            className="run-button"
-            type="button"
-            disabled={!selected || starting || isRunning || rateLimitCountdown !== null}
-            onClick={handleRun}
-            aria-describedby={rateLimitCountdown !== null ? "rate-limit-countdown" : undefined}
-          >
-            {starting ? "Starting…" : isRunning ? "Running…" : rateLimitCountdown !== null ? `Retry in ${rateLimitCountdown}s` : "Run on Testnet"}<PlayIcon />
-          </button>
+          <div className="run-action">
+            <button
+              className="run-button"
+              type="button"
+              disabled={!canRun}
+              onClick={handleRun}
+              aria-keyshortcuts="Control+Enter Meta+Enter"
+              aria-describedby={rateLimitCountdown !== null ? "run-shortcut-hint rate-limit-countdown" : "run-shortcut-hint"}
+              title="Run selected scenario (Ctrl+Enter / ⌘+Enter)"
+            >
+              {starting ? "Starting…" : isRunning ? "Running…" : rateLimitCountdown !== null ? `Retry in ${rateLimitCountdown}s` : "Run on Testnet"}<PlayIcon />
+            </button>
+            <p id="run-shortcut-hint" className="shortcut-hint">
+              Shortcut: <kbd>Ctrl</kbd> + <kbd>Enter</kbd> <span aria-hidden="true">(</span><span className="sr-only">or </span><kbd>⌘</kbd> + <kbd>Enter</kbd> on macOS<span aria-hidden="true">)</span>
+            </p>
+          </div>
           {rateLimitCountdown !== null && (
             <p id="rate-limit-countdown" className="rate-limit-note" role="status" aria-live="polite">
               Rate limited — you can try again in <strong>{rateLimitCountdown}s</strong>.
@@ -1084,6 +1235,13 @@ export function Dashboard() {
           </div>
         )}
 
+        <RecentRunsPanel
+          runs={recentRuns}
+          activeRunId={run?.id ?? null}
+          scenarios={scenarios}
+          onSelect={handleSelectRecentRun}
+        />
+
         {viewMode === "compare" ? (
           <ReportComparisonView currentRun={run} />
         ) : !run ? (
@@ -1116,6 +1274,52 @@ export function Dashboard() {
 
       <footer className="shell"><span>ESURE / TEST WITH CONFIDENCE</span><span>BUILT FOR STELLAR</span></footer>
     </main>
+  );
+}
+
+// #6 — Session "Recent runs" panel. Each entry is a native button, so the
+// list is reachable with Tab and activated with Enter/Space.
+function RecentRunsPanel({
+  runs,
+  activeRunId,
+  scenarios,
+  onSelect,
+}: {
+  runs: RunReport[];
+  activeRunId: string | null;
+  scenarios: ScenarioSummary[];
+  onSelect: (run: RunReport) => void;
+}) {
+  return (
+    <section className="recent-runs" aria-labelledby="recent-runs-heading">
+      <h3 id="recent-runs-heading" className="label">Recent runs</h3>
+      {runs.length === 0 ? (
+        <p className="recent-runs__empty">No completed runs yet in this session. Finished runs will appear here.</p>
+      ) : (
+        <ul className="recent-runs__list">
+          {runs.map((entry) => {
+            const completedIso = entry.completedAt ?? entry.createdAt;
+            const scenarioName = scenarios.find((s) => s.id === entry.scenarioId)?.name ?? entry.scenarioId;
+            const isActive = entry.id === activeRunId;
+            return (
+              <li key={entry.id}>
+                <button
+                  type="button"
+                  className={`recent-run ${isActive ? "active" : ""}`}
+                  aria-current={isActive ? "true" : undefined}
+                  aria-label={`Load run ${entry.id}: ${scenarioName}, ${entry.status}, completed ${formatLocaleDateTime(completedIso)}`}
+                  onClick={() => onSelect(entry)}
+                >
+                  <code className="recent-run__scenario">{entry.scenarioId}</code>
+                  <StatusBadge status={entry.status} />
+                  <time className="recent-run__time" dateTime={completedIso}>{formatLocaleDateTime(completedIso)}</time>
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </section>
   );
 }
 
@@ -1198,6 +1402,13 @@ function RunView({ run, reportFilter, scenarioName, onCancelled }: { run: RunRep
     }
   };
 
+  // #14 — Per-step collapse state, keyed by step id. Not persisted: it lives only
+  // as long as this report view. Passing steps default to collapsed.
+  const [stepExpanded, setStepExpanded] = useState<Record<string, boolean>>({});
+  const isStepExpanded = (step: StepResult) => stepExpanded[step.id] ?? step.status !== "passed";
+  const toggleStep = (step: StepResult) =>
+    setStepExpanded((prev) => ({ ...prev, [step.id]: !isStepExpanded(step) }));
+
   const visibleSteps = run.steps
     .map((step, index) => ({ step, index }))
     .filter(({ step }) => reportFilter === "all" || step.status === "failed");
@@ -1253,7 +1464,9 @@ function RunView({ run, reportFilter, scenarioName, onCancelled }: { run: RunRep
               : "No steps or assertions are currently marked as failed."}</p>
           </div>
         )}
-        {run.steps.map((step, index) => (
+        {run.steps.map((step, index) => {
+          const expanded = isStepExpanded(step);
+          return (
           <div
             className="timeline-row report-row"
             key={step.id}
@@ -1264,18 +1477,39 @@ function RunView({ run, reportFilter, scenarioName, onCancelled }: { run: RunRep
             <div>
               <span className="label">STEP {String(index + 1).padStart(2, "0")} / {step.type}</span>
               <span className="print-status-label">{titleCase(step.status)}</span>
-              <strong>{humanize(step.id)}</strong><p>{step.message}</p>
-              {step.transactionHash && (
-                <div className="tx-actions">
-                  <a href={`https://stellar.expert/explorer/testnet/tx/${step.transactionHash}`} target="_blank" rel="noreferrer">View transaction <ArrowIcon /></a>
-                  <CopyButton value={step.transactionHash} label={`transaction ${step.transactionHash}`} />
-                  <code className="transaction-hash print-only">{step.transactionHash}</code>
-                </div>
-              )}
+              <button
+                type="button"
+                className="step-toggle"
+                aria-expanded={expanded}
+                aria-controls={`step-body-${step.id}`}
+                onClick={() => toggleStep(step)}
+              >
+                <strong>{humanize(step.id)}</strong>
+                <ChevronIcon rotated={expanded} />
+              </button>
+              <div className="step-body" id={`step-body-${step.id}`} hidden={!expanded}>
+                <p>{step.message}</p>
+                {step.transactionHash && (
+                  <div className="tx-actions">
+                    <a
+                      className="tx-link"
+                      href={stellarExpertTxUrl(step.transactionHash)}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      title={step.transactionHash}
+                    >
+                      <code>{truncateHash(step.transactionHash)}</code> <ArrowIcon />
+                    </a>
+                    <CopyButton value={step.transactionHash} label={`transaction ${step.transactionHash}`} />
+                    <code className="transaction-hash print-only">{step.transactionHash}</code>
+                  </div>
+                )}
+              </div>
             </div>
             <StepMeta step={step} />
           </div>
-        ))}
+          );
+        })}
         {run.assertions.map((assertion, index) => (
           <AssertionRow key={`${assertion.type}-${index}`} assertion={assertion} reportFilter={reportFilter} />
         ))}
@@ -1643,6 +1877,18 @@ function serializeJsonValue(value: JsonValue): string {
   }
 }
 
+function EmptyScenariosIllustration() {
+  return (
+    <svg className="empty-scenarios-illustration" viewBox="0 0 96 72" width="96" height="72" fill="none" aria-hidden="true" focusable="false">
+      <rect x="10" y="14" width="56" height="44" rx="4" stroke="currentColor" strokeWidth="2" strokeDasharray="4 3" />
+      <rect x="26" y="6" width="56" height="44" rx="4" fill="#f8f6f0" stroke="currentColor" strokeWidth="2" />
+      <path d="M36 20h36M36 28h28M36 36h20" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+      <circle cx="72" cy="52" r="10" fill="#f8f6f0" stroke="currentColor" strokeWidth="2" />
+      <path d="M68 52h8" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+    </svg>
+  );
+}
+
 function EmptyReport() {
   return <div className="empty-report"><div className="empty-glyph"><span /><span /><span /></div><strong>No run yet</strong><p>Select a scenario and run it to see each Stellar operation appear here.</p></div>;
 }
@@ -1727,6 +1973,17 @@ function ChevronIcon({ rotated }: { rotated?: boolean } = {}) {
       <path d="M4 6l4 4 4-4" />
     </svg>
   );
+}
+
+/** #19 — Actionable message for a failed scenario catalogue fetch (non-2xx or thrown). */
+export function describeCatalogueError(reason: unknown): string {
+  if (reason instanceof ApiError) {
+    return `The scenario service responded with HTTP ${reason.status}: ${reason.message} (${reason.code})`;
+  }
+  if (reason instanceof TypeError) {
+    return "Could not reach the scenario service. Check your connection or that the backend is running, then retry.";
+  }
+  return readError(reason);
 }
 
 function readError(reason: unknown): string {

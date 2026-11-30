@@ -12,7 +12,7 @@ import type { ScenarioDefinition } from "../src/domain.js";
 
 function definition(memo: string = "SoroLink memo tracking"): ScenarioDefinition {
   return {
-    schemaVersion: 1, id: "memo-test", version: 1, name: "Memo test", description: "Synthetic memo test", network: "testnet",
+    schemaVersion: 1, id: "memo-test", version: "1.0.0", name: "Memo test", description: "Synthetic memo test", network: "testnet",
     accounts: [{ id: "sender", generate: true, fund: false }, { id: "recipient", generate: true, fund: false }],
     assets: [{ id: "xlm", type: "native" }],
     steps: [{ id: "pay", type: "payment", from: "sender", to: "recipient", asset: "xlm", amount: "1", memo }],
@@ -32,6 +32,16 @@ describe("text memo validation and contract", () => {
     const stepInput = definition();
     if (stepInput.steps[0]?.type === "payment") stepInput.steps[0].memo = memo;
     expect(() => prepareScenario(stepInput)).toThrow(ScenarioValidationError);
+    const assertionInput = definition();
+    assertionInput.assertions = [{ type: "transactionMemoEquals", step: "pay", memo }];
+    expect(() => prepareScenario(assertionInput)).toThrow(ScenarioValidationError);
+  });
+
+  it.each(["\u0000", "\b", "\t", "\n", "\r", "\u001f", "\u007f", "\u0085", "\u2028", "\u2029"])("rejects control character memo %j", (memo) => {
+    const stepInput = definition();
+    if (stepInput.steps[0]?.type === "payment") stepInput.steps[0].memo = memo;
+    expect(() => prepareScenario(stepInput)).toThrow(ScenarioValidationError);
+
     const assertionInput = definition();
     assertionInput.assertions = [{ type: "transactionMemoEquals", step: "pay", memo }];
     expect(() => prepareScenario(assertionInput)).toThrow(ScenarioValidationError);
@@ -57,7 +67,7 @@ describe("text memo validation and contract", () => {
     expect(schema).toContain("transactionMemoEquals");
     expect(schema).toContain("28 UTF-8 bytes");
     const fixture = createScenarioRegistry().find("payment-with-memo")!;
-    expect(fixture.version).toBe(2);
+    expect(fixture.version).toBe("1.0.0");
     expect(fixture.steps[0]).toMatchObject({ type: "payment", memo: "SoroLink memo tracking" });
     expect(fixture.assertions).toContainEqual({ type: "transactionMemoEquals", step: "send-xlm-with-memo", memo: "SoroLink memo tracking" });
   });
@@ -69,6 +79,8 @@ describe("text memo validation and contract", () => {
       for (const url of ["/api/v1/scenarios/validate", "/api/v1/runs/definitions"]) {
         const invalid = await app.inject({ method: "POST", url, payload: definition("😀".repeat(8)) });
         expect(invalid.statusCode).toBe(400);
+        const withControl = await app.inject({ method: "POST", url, payload: definition("safe\nmemo") });
+        expect(withControl.statusCode).toBe(400);
       }
       const valid = await app.inject({ method: "POST", url: "/api/v1/scenarios/validate", payload: definition("😀".repeat(7)) });
       expect(valid.statusCode).toBe(200);

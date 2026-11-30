@@ -4,10 +4,28 @@ import { OptimisticConcurrencyError, RunCapacityError } from "./errors.js";
 import type { PoolClient, QueryResultRow } from "pg";
 import type { Database } from "./database.js";
 
+/** Issue #41: one page of runs, newest first. */
+export interface RunPage {
+  items: RunReport[];
+  hasMore: boolean;
+}
+
 export interface RunStore {
   create(run: RunReport): void | Promise<void>;
   get(id: string): RunReport | undefined | Promise<RunReport | undefined>;
   update(id: string, update: Partial<RunReport>): RunReport | Promise<RunReport>;
+  /** Issue #41: list retained runs newest first (createdAt desc, id desc). */
+  list(limit: number, offset: number): RunPage | Promise<RunPage>;
+}
+
+export interface RunExportRow {
+  runId: string;
+  scenarioId: string;
+  status: RunReport["status"];
+  createdAt: string;
+  completedAt?: string;
+  durationMs: number;
+  report: RunReport;
 }
 
 export class InMemoryRunStore implements RunStore {
@@ -49,6 +67,16 @@ export class InMemoryRunStore implements RunStore {
     return structuredClone(updated);
   }
 
+  list(limit: number, offset: number): RunPage {
+    this.removeExpired();
+    const sorted = [...this.#runs.values()].sort((a, b) => {
+      const byCreated = Date.parse(b.createdAt) - Date.parse(a.createdAt);
+      return byCreated !== 0 ? byCreated : b.id.localeCompare(a.id);
+    });
+    const page = sorted.slice(offset, offset + limit);
+    return { items: page.map((run) => structuredClone(run)), hasMore: offset + page.length < sorted.length };
+  }
+
   private removeExpired(): void {
     const cutoff = this.now() - this.retentionMs;
     for (const [id, run] of this.#runs) {
@@ -76,7 +104,7 @@ export class InMemoryRunStore implements RunStore {
 interface PersistedRunRow extends QueryResultRow {
   run_id: string;
   scenario_id: string;
-  scenario_version: number;
+  scenario_version: string;
   scenario_schema_version: 1;
   scenario_content_hash: string;
   network: "testnet";
@@ -88,6 +116,8 @@ interface PersistedRunRow extends QueryResultRow {
   assertions: RunReport["assertions"];
   summary: RunReport["summary"];
   error: RunReport["error"] | null;
+  duration_ms: number | string | null;
+  created_at_cursor: string;
 }
 
 export class PostgresRunStore implements RunStore {
@@ -126,6 +156,22 @@ export class PostgresRunStore implements RunStore {
     return row ? reportFromRow(row) : undefined;
   }
 
+  async list(limit: number, offset: number): Promise<RunPage> {
+    const result = await this.database.query<PersistedRunRow>(
+      `SELECT run_id, scenario_id, scenario_version, scenario_schema_version,
+        scenario_content_hash, network, status, version, created_at, completed_at,
+        steps, assertions, summary, error
+      FROM runs
+      WHERE scenario_id IS NOT NULL
+        AND (completed_at IS NULL OR completed_at > clock_timestamp() - ($3 * interval '1 millisecond'))
+      ORDER BY created_at DESC, run_id DESC
+      LIMIT $1 OFFSET $2`,
+      [limit + 1, offset, this.retentionMs],
+    );
+    const rows = result.rows.slice(0, limit);
+    return { items: rows.map(reportFromRow), hasMore: result.rows.length > limit };
+  }
+
   async update(id: string, update: Partial<RunReport>): Promise<RunReport> {
     // Capture the version observed by the caller's preceding `get()` before this
     // update's own `get()` refreshes the cache. The conditional UPDATE below
@@ -158,6 +204,44 @@ export class PostgresRunStore implements RunStore {
     if (result.rowCount !== 1) throw new OptimisticConcurrencyError(id);
     this.#versions.set(id, expectedVersion + 1);
     return structuredClone(updated);
+  }
+
+  async *exportRows(batchSize = 500): AsyncGenerator<RunExportRow> {
+    const pageSize = Math.max(1, Math.min(5_000, Math.trunc(batchSize)));
+    let lastCreatedAt: string | undefined;
+    let lastRunId: string | undefined;
+    for (;;) {
+      const result = await this.database.query<PersistedRunRow>(
+        `SELECT run_id, scenario_id, scenario_version, scenario_schema_version,
+          scenario_content_hash, network, status, version, created_at, completed_at,
+          duration_ms, steps, assertions, summary, error,
+          created_at::text AS created_at_cursor
+        FROM runs
+        WHERE scenario_id IS NOT NULL
+          AND (completed_at IS NULL OR completed_at > clock_timestamp() - ($1 * interval '1 millisecond'))
+          AND (($2::timestamptz IS NULL) OR (created_at, run_id) > ($2::timestamptz, $3::uuid))
+        ORDER BY created_at ASC, run_id ASC
+        LIMIT $4`,
+        [this.retentionMs, lastCreatedAt ?? null, lastRunId ?? null, pageSize],
+      );
+      if (result.rows.length === 0) return;
+      for (const row of result.rows) {
+        const report = reportFromRow(row);
+        const durationMs = Number(row.duration_ms ?? report.summary.totalDurationMs ?? 0);
+        yield {
+          runId: report.id,
+          scenarioId: report.scenarioId,
+          status: report.status,
+          createdAt: report.createdAt,
+          ...(report.completedAt && { completedAt: report.completedAt }),
+          durationMs,
+          report,
+        };
+        lastCreatedAt = row.created_at_cursor;
+        lastRunId = row.run_id;
+      }
+      if (result.rows.length < pageSize) return;
+    }
   }
 
   /**
